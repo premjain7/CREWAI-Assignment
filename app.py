@@ -9,14 +9,18 @@ Response: {"output": "..."}
 import asyncio
 from io import StringIO
 import json
+import logging
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("crewai_backend")
 
 # Load local environment if present
 load_dotenv()
@@ -83,14 +87,14 @@ def get_llm(
     api_key = get_gemini_api_key()
     selected_model = model or os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
 
-    # Bound per-request HTTP timeout and avoid retry loops on 429/503 upstream errors
+    # Bound per-request HTTP timeout and avoid retry cascades on 429/503/504 errors
     http_options = types.HttpOptions(
         timeout=GEMINI_TIMEOUT_MS,
         retry_options=types.HttpRetryOptions(
             attempts=2,
-            initial_delay=1.0,
-            max_delay=4.0,
-            http_status_codes=[408, 500, 502, 504],
+            initial_delay=0.5,
+            max_delay=2.0,
+            http_status_codes=[408, 500, 502],
         ),
     )
 
@@ -111,6 +115,18 @@ def sanitize_error_message(message: str) -> str:
     redacted = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_KEY]", message)
     redacted = re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", redacted)
     return redacted
+
+
+def is_upstream_api_error(exc: Exception) -> bool:
+    """Return True if an exception represents an upstream API quota, availability, or timeout error."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    err_text = str(exc)
+    err_upper = err_text.upper()
+    return any(
+        marker in err_text or marker in err_upper
+        for marker in ("429", "503", "504", "RESOURCE_EXHAUSTED", "RATE LIMIT", "QUOTA", "UNAVAILABLE", "HIGH DEMAND", "DEADLINE_EXCEEDED")
+    )
 
 
 def handle_agent_exception(agent_label: str, exc: Exception) -> HTTPException:
@@ -157,11 +173,11 @@ def handle_agent_exception(agent_label: str, exc: Exception) -> HTTPException:
 # ---------------------------------------------------------------------------
 # Shared Custom Tools
 # ---------------------------------------------------------------------------
-def perform_duckduckgo_search(query: str, max_results: int = 5) -> str:
-    """Search DuckDuckGo and return formatted titles, snippets, and source URLs."""
+def perform_duckduckgo_search(query: str, max_results: int = 5, timeout: int = 10) -> str:
+    """Search DuckDuckGo with a bounded socket timeout and return formatted titles, snippets, and source URLs."""
     try:
         from ddgs import DDGS
-        results = DDGS().text(query, max_results=max_results)
+        results = DDGS(timeout=timeout).text(query, max_results=max_results)
         if not results:
             return "No search results found for this query."
         output = []
@@ -191,27 +207,29 @@ async def run_agent1_blog_post(topic: str) -> str:
     @tool("DuckDuckGo Search")
     def ddg_tool(query: str) -> str:
         """Search the web for information about the blog topic."""
-        return perform_duckduckgo_search(query, max_results=5)
+        return perform_duckduckgo_search(query, max_results=3, timeout=10)
 
-    llm = get_llm(temperature=0.2)
+    llm = get_llm(temperature=0.2, max_tokens=2048)
 
     researcher = Agent(
         role="Research Specialist",
-        goal="Research the given topic using web search and collect relevant facts, useful insights, and source URLs.",
+        goal="Research the given topic using web search and collect concise facts, insights, and source URLs.",
         backstory="You are a careful research specialist. You distinguish evidence from assumptions and never invent sources.",
         tools=[ddg_tool],
         llm=llm,
         verbose=False,
-        max_iter=5,
+        max_iter=2,
+        max_retry_limit=0,
     )
 
     writer = Agent(
         role="Professional Blog Writer",
-        goal="Write an engaging blog post of approximately 600 words using the research provided.",
+        goal="Write an engaging blog post of approximately 500-600 words using the research provided.",
         backstory="You are a professional content writer who turns research into clear, engaging, well-structured articles.",
         llm=llm,
         verbose=False,
-        max_iter=3,
+        max_iter=2,
+        max_retry_limit=0,
     )
 
     editor = Agent(
@@ -220,43 +238,44 @@ async def run_agent1_blog_post(topic: str) -> str:
         backstory="You are a meticulous editor. Preserve supported facts, remove unsupported claims, improve clarity, and output the polished article.",
         llm=llm,
         verbose=False,
-        max_iter=3,
+        max_iter=2,
+        max_retry_limit=0,
     )
 
     research_task = Task(
         description=(
-            f"Research the topic: {clean_topic}\n"
-            "Investigate key facts, recent developments, useful examples, and relevant source URLs. "
-            "Return organized research notes."
+            f"Research: {clean_topic}\n"
+            "Run one focused web search and return 5-6 concise bullet points with key facts, examples, and up to 3 source URLs."
         ),
-        expected_output="Organized research notes with key findings and source URLs.",
+        expected_output="Concise bullet-point research notes with up to 3 source URLs.",
         agent=researcher,
     )
 
     writing_task = Task(
         description=(
-            f"Write a complete blog post of approximately 600 words about {clean_topic}, "
-            "using the research from the preceding task. Include an engaging title, introduction, "
-            "logical section headings, examples, and a conclusion."
+            f"Write a ~500-600 word Markdown blog post about {clean_topic} using the research notes. "
+            "Include a title, short intro, 2-3 headings, concrete examples, and a conclusion."
         ),
-        expected_output="A complete Markdown blog post draft with title, headings, and conclusion.",
+        expected_output="A concise Markdown blog post draft (~500-600 words) with title, headings, and conclusion.",
         agent=writer,
+        context=[research_task],
     )
 
     editing_task = Task(
         description=(
-            f"Edit the blog post draft about {clean_topic}. "
-            "Improve grammar, tone, clarity, and factual consistency. "
-            "Return the complete, final edited Markdown article."
+            f"Polish the blog post draft about {clean_topic} for grammar, clarity, and factual consistency. "
+            "Return the final edited Markdown article."
         ),
         expected_output="The final edited Markdown blog post ready for publication.",
         agent=editor,
+        context=[writing_task],
     )
 
     crew = Crew(
         agents=[researcher, writer, editor],
         tasks=[research_task, writing_task, editing_task],
         process=Process.sequential,
+        max_rpm=10,
         verbose=False,
     )
 
@@ -340,13 +359,14 @@ async def run_agent2_competitor_analysis(input_text: str) -> str:
         for idx, url in enumerate(urls)
     )
 
-    llm = get_llm(temperature=0.2, max_tokens=4096)
+    llm_analyst = get_llm(temperature=0.2, max_tokens=1536)
+    llm_strategist = get_llm(temperature=0.2, max_tokens=2560)
 
     analyst = Agent(
         role="Competitive Research Analyst",
         goal="Extract concise, verified capabilities, pricing, and recent news for all 3 competitors.",
         backstory="You distill pre-collected competitor data into brief, factual research notes without inventing pricing.",
-        llm=llm,
+        llm=llm_analyst,
         max_iter=3,
         max_retry_limit=0,
         verbose=False,
@@ -356,7 +376,7 @@ async def run_agent2_competitor_analysis(input_text: str) -> str:
         role="Competitive Strategist",
         goal="Turn verified competitor notes into a structured Markdown report with comparison, SWOT, and takeaways.",
         backstory="You write concise, executive-ready competitive intelligence reports.",
-        llm=llm,
+        llm=llm_strategist,
         max_iter=3,
         max_retry_limit=0,
         verbose=False,
@@ -413,13 +433,17 @@ async def run_agent3_meeting_notes(transcript: str) -> str:
     if len(clean_transcript) < 10:
         raise ValueError("Please provide a valid meeting transcript text (minimum 10 characters).")
 
-    llm = get_llm(temperature=0.2)
+    bounded_transcript = clean_transcript[:12000]
+    llm_extract = get_llm(temperature=0.2, max_tokens=1024)
+    llm_format = get_llm(temperature=0.2, max_tokens=2048)
 
     summarizer = Agent(
         role="Meeting Summarizer",
         goal="Summarize the meeting transcript in concise, impactful bullet points.",
         backstory="You extract key updates, milestones, and project goals from meeting records.",
-        llm=llm,
+        llm=llm_extract,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
@@ -427,7 +451,9 @@ async def run_agent3_meeting_notes(transcript: str) -> str:
         role="Action Item Extractor",
         goal="Identify every action item, responsible owner, and deadline from the transcript.",
         backstory="You track commitments accurately and never fabricate owners or deadlines.",
-        llm=llm,
+        llm=llm_extract,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
@@ -435,7 +461,9 @@ async def run_agent3_meeting_notes(transcript: str) -> str:
         role="Decision Logger",
         goal="Document all confirmed decisions explicitly agreed upon during the meeting.",
         backstory="You maintain accurate decision logs and distinguish approved proposals from tentative ideas.",
-        llm=llm,
+        llm=llm_extract,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
@@ -443,26 +471,28 @@ async def run_agent3_meeting_notes(transcript: str) -> str:
         role="Meeting Notes Formatter",
         goal="Combine the summary, action items, and decisions into a professional Markdown meeting record.",
         backstory="You format clean, actionable meeting minutes with clear Markdown tables.",
-        llm=llm,
+        llm=llm_format,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
     summary_task = Task(
-        description=f"Read the transcript:\n\n{clean_transcript}\n\nSummarize the main discussion in 5 concise bullet points.",
+        description=f"Read the transcript:\n\n{bounded_transcript}\n\nSummarize the main discussion in 5 concise bullet points.",
         expected_output="Five concise bullet points summarizing the meeting.",
         agent=summarizer,
         async_execution=True,
     )
 
     action_task = Task(
-        description=f"Extract all action items from the transcript:\n\n{clean_transcript}\n\nList Task, Owner, and Deadline for each.",
+        description=f"Extract all action items from the transcript:\n\n{bounded_transcript}\n\nList Task, Owner, and Deadline for each.",
         expected_output="A structured list of action items, owners, and deadlines.",
         agent=action_finder,
         async_execution=True,
     )
 
     decision_task = Task(
-        description=f"Identify the decisions explicitly confirmed in the transcript:\n\n{clean_transcript}",
+        description=f"Identify the decisions explicitly confirmed in the transcript:\n\n{bounded_transcript}",
         expected_output="A concise list of confirmed meeting decisions.",
         agent=decision_logger,
         async_execution=True,
@@ -488,10 +518,11 @@ Do not invent missing facts.
         agents=[summarizer, action_finder, decision_logger, formatter],
         tasks=[summary_task, action_task, decision_task, format_task],
         process=Process.sequential,
+        max_rpm=10,
         verbose=False,
     )
 
-    result = await asyncio.to_thread(crew.kickoff, inputs={"transcript": clean_transcript})
+    result = await asyncio.to_thread(crew.kickoff, inputs={"transcript": bounded_transcript})
     return str(result).strip()
 
 
@@ -556,13 +587,16 @@ async def run_agent4_data_report(csv_input: str) -> str:
         raise ValueError("CSV data must contain at least 1 record and 2 columns with headers.")
 
     metrics = compute_ground_truth_metrics(df)
-    llm = get_llm(temperature=0.2)
+    llm_analyst = get_llm(temperature=0.2, max_tokens=1024)
+    llm_report = get_llm(temperature=0.2, max_tokens=2048)
 
     data_analyst = Agent(
         role="Sales Data Analyst",
         goal="Produce an accurate, structured summary of sales statistics based on verified metrics.",
         backstory="You are a careful data analyst who works with verified numbers and never invents figures.",
-        llm=llm,
+        llm=llm_analyst,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
@@ -570,7 +604,9 @@ async def run_agent4_data_report(csv_input: str) -> str:
         role="Business Insight Writer",
         goal="Translate sales statistics into clear business insights and practical recommendations.",
         backstory="You explain trends simply and offer data-backed recommendations.",
-        llm=llm,
+        llm=llm_report,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
@@ -578,7 +614,9 @@ async def run_agent4_data_report(csv_input: str) -> str:
         role="Sales Report Reviewer",
         goal="Audit the sales report for numerical accuracy, consistency, and sound recommendations.",
         backstory="You verify every number against ground-truth data and format the final report.",
-        llm=llm,
+        llm=llm_report,
+        max_iter=2,
+        max_retry_limit=0,
         verbose=False,
     )
 
@@ -618,6 +656,7 @@ Correct any discrepancy and format the final Markdown report with clear headings
         agents=[data_analyst, insight_writer, reviewer],
         tasks=[analysis_task, insight_task, review_task],
         process=Process.sequential,
+        max_rpm=10,
         verbose=False,
     )
 
@@ -653,7 +692,7 @@ async def run_agent5_customer_support(ticket_text: str) -> str:
 
         @listen(receive_ticket)
         def categorize_ticket(self):
-            llm = get_llm(temperature=0.1)
+            llm = get_llm(temperature=0.1, max_tokens=32)
             prompt = f"""
 Classify this customer ticket into exactly ONE category:
 - billing: payments, refunds, invoices, subscription charges
@@ -752,7 +791,7 @@ async def run_agent6_resume_screening(resume_text: str) -> str:
 
         @listen(load_resume)
         def score_resume(self):
-            llm = get_llm(temperature=0.1)
+            llm = get_llm(temperature=0.1, max_tokens=512)
             prompt = f"""
 Evaluate the overall professional and technical quality of this resume on a scale from 0 to 10.
 Consider clarity, demonstrated skills, practical experience, education, and achievements.
@@ -778,6 +817,8 @@ Return ONLY valid JSON:
                 self.state.strengths = [str(s) for s in data.get("strengths", [])]
                 self.state.areas_to_improve = [str(a) for a in data.get("areas_to_improve", [])]
             except Exception as e:
+                if is_upstream_api_error(e):
+                    raise
                 self.state.score = None
                 self.state.explanation = f"Automated scoring encountered parsing error: {e}"
 
@@ -791,12 +832,14 @@ Return ONLY valid JSON:
 
         @listen("shortlist")
         def process_shortlist(self):
-            llm = get_llm(temperature=0.2)
+            llm = get_llm(temperature=0.2, max_tokens=1024)
             summary_agent = Agent(
                 role="Talent Acquisition Lead",
                 goal="Prepare an executive candidate summary highlighting verified strengths.",
                 backstory="You prepare candidate profiles for hiring managers based strictly on resume evidence.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -804,13 +847,13 @@ Return ONLY valid JSON:
                 expected_output="An executive candidate profile covering core competencies, standout projects, and recommendations.",
                 agent=summary_agent,
             )
-            crew = Crew(agents=[summary_agent], tasks=[task], verbose=False)
+            crew = Crew(agents=[summary_agent], tasks=[task], max_rpm=10, verbose=False)
             self.state.summary_or_email = str(crew.kickoff()).strip()
             self.state.status = "Shortlisted for Interview"
 
         @listen("reject")
         def process_reject(self):
-            llm = get_llm(temperature=0.2)
+            llm = get_llm(temperature=0.2, max_tokens=512)
             prompt = f"""
 Draft a polite, respectful candidate rejection email.
 Do not disclose internal scores. Thank the candidate and encourage future applications.
@@ -878,7 +921,7 @@ async def run_agent7_bug_triage(input_text: str) -> str:
 
         @listen(load_issue)
         def classify_issue(self):
-            llm = get_llm(temperature=0.1)
+            llm = get_llm(temperature=0.1, max_tokens=128)
             prompt = f"""
 Classify this software issue into exactly ONE category: bug, feature, or question.
 - bug: broken behavior, crash, error, or defect.
@@ -903,7 +946,9 @@ Return ONLY valid JSON:
                 else:
                     self.state.issue_type = "question"
                 self.state.reason = str(data.get("reason", "Standard classification"))
-            except Exception:
+            except Exception as e:
+                if is_upstream_api_error(e):
+                    raise
                 self.state.issue_type = "question"
                 self.state.reason = "Defaulted to question following parsing check."
 
@@ -913,12 +958,14 @@ Return ONLY valid JSON:
 
         @listen("bug")
         def bug_crew(self):
-            llm = get_llm(temperature=0.1)
+            llm = get_llm(temperature=0.1, max_tokens=1536)
             agent = Agent(
                 role="Bug Triage Specialist",
                 goal="Assess defect severity and outline reproduction steps.",
                 backstory="You analyze software bugs, assign severity ratings, and isolate reproduction criteria.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -926,16 +973,18 @@ Return ONLY valid JSON:
                 expected_output="A structured bug triage report.",
                 agent=agent,
             )
-            self.state.analysis = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.analysis = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen("feature")
         def feature_crew(self):
-            llm = get_llm(temperature=0.1)
+            llm = get_llm(temperature=0.1, max_tokens=1536)
             agent = Agent(
                 role="Product Analyst",
                 goal="Convert feature requests into structured user stories with acceptance criteria.",
                 backstory="You define user needs and acceptance tests for product engineering teams.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -943,16 +992,18 @@ Return ONLY valid JSON:
                 expected_output="A user story with acceptance criteria.",
                 agent=agent,
             )
-            self.state.analysis = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.analysis = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen("question")
         def question_crew(self):
-            llm = get_llm(temperature=0.1)
+            llm = get_llm(temperature=0.1, max_tokens=1536)
             agent = Agent(
                 role="Developer Support Engineer",
                 goal="Provide a concise, helpful answer to technical queries.",
                 backstory="You guide developers on proper system configuration and API usage.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -960,7 +1011,7 @@ Return ONLY valid JSON:
                 expected_output="A clear technical support response.",
                 agent=agent,
             )
-            self.state.analysis = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.analysis = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen(or_(bug_crew, feature_crew, question_crew))
         def finish_triage(self):
@@ -996,17 +1047,17 @@ async def run_agent8_content_repurposing(source_text_or_url: str) -> str:
     if not clean_source:
         raise ValueError("Please provide an article text or website URL.")
 
-    # Check for URL input
+    # Check for URL input (offloaded from event loop with bounded 15s timeout)
     article_text = clean_source
     if clean_source.startswith(("http://", "https://")):
-        try:
-            from crewai_tools import ScrapeWebsiteTool
-            scraper = ScrapeWebsiteTool(website_url=clean_source)
-            scraped = scraper.run()
-            if scraped and str(scraped).strip():
-                article_text = str(scraped).strip()
-        except Exception:
-            article_text = clean_source
+        scraped = await _prefetch_with_timeout(
+            lambda u: _scrape_competitor_site(u, max_chars=6000),
+            clean_source,
+            "Website scraping",
+            15.0,
+        )
+        if scraped and not scraped.startswith(("Website scraping ", "No textual content")):
+            article_text = scraped
 
     if len(article_text) < 30:
         raise ValueError("Input is too short to extract meaningful content (minimum 30 characters required).")
@@ -1022,12 +1073,14 @@ async def run_agent8_content_repurposing(source_text_or_url: str) -> str:
 
         @listen(load_source)
         def extract_insights(self):
-            llm = get_llm(temperature=0.3)
+            llm = get_llm(temperature=0.3, max_tokens=1024)
             extractor = Agent(
                 role="Article Insight Extractor",
                 goal="Extract key ideas, arguments, and takeaways from the article.",
                 backstory="You extract central ideas from source material without inventing claims.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1035,16 +1088,18 @@ async def run_agent8_content_repurposing(source_text_or_url: str) -> str:
                 expected_output="A structured summary of key ideas.",
                 agent=extractor,
             )
-            self.state.article_points = str(Crew(agents=[extractor], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.article_points = str(Crew(agents=[extractor], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen(extract_insights)
         def make_linkedin(self):
-            llm = get_llm(temperature=0.4)
+            llm = get_llm(temperature=0.4, max_tokens=768)
             agent = Agent(
                 role="LinkedIn Content Strategist",
                 goal="Draft an engaging LinkedIn post of ~150 words.",
                 backstory="You write compelling, professional social content with strong hooks and calls to action.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1052,16 +1107,18 @@ async def run_agent8_content_repurposing(source_text_or_url: str) -> str:
                 expected_output="A professional LinkedIn post.",
                 agent=agent,
             )
-            self.state.linkedin_post = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.linkedin_post = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen(extract_insights)
         def make_twitter(self):
-            llm = get_llm(temperature=0.4)
+            llm = get_llm(temperature=0.4, max_tokens=768)
             agent = Agent(
                 role="Twitter/X Thread Writer",
                 goal="Draft an engaging 5-to-6 tweet thread.",
                 backstory="You break down complex ideas into numbered, concise tweets.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1069,16 +1126,18 @@ async def run_agent8_content_repurposing(source_text_or_url: str) -> str:
                 expected_output="Six numbered tweets.",
                 agent=agent,
             )
-            self.state.twitter_thread = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.twitter_thread = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen(extract_insights)
         def make_newsletter(self):
-            llm = get_llm(temperature=0.4)
+            llm = get_llm(temperature=0.4, max_tokens=768)
             agent = Agent(
                 role="Newsletter Writer",
                 goal="Write an email newsletter summary with key bullet points.",
                 backstory="You write concise, valuable newsletter overviews for subscribers.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1086,7 +1145,7 @@ async def run_agent8_content_repurposing(source_text_or_url: str) -> str:
                 expected_output="Newsletter intro and 3 key bullets.",
                 agent=agent,
             )
-            self.state.newsletter = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.newsletter = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @listen(and_(make_linkedin, make_twitter, make_newsletter))
         def complete_pack(self):
@@ -1142,33 +1201,39 @@ async def run_agent9_lead_qualification(input_text: str) -> str:
             name = clean_input
             website = "https://example.com"
 
+    # Pre-scrape website once asynchronously with a 15s timeout guard
+    prefetched_site = await _prefetch_with_timeout(
+        lambda u: _scrape_competitor_site(u, max_chars=4000),
+        website,
+        "Website scraping",
+        15.0,
+    )
+    if prefetched_site.startswith(("Website scraping ", "No textual content")):
+        prefetched_site = "Public web scraping unavailable. Evaluated from company domain context."
+
     class LeadQualificationFlow(Flow[LeadState]):
-        def __init__(self, c_name: str, c_url: str):
+        def __init__(self, c_name: str, c_url: str, site_text: str):
             super().__init__()
             self.c_name = c_name
             self.c_url = c_url
+            self.site_text = site_text
 
         @start()
         def load_lead(self):
             self.state.lead_name = self.c_name
             self.state.website = self.c_url
+            self.state.website_content = self.site_text
 
         @listen(load_lead)
         def enrich_lead(self):
-            try:
-                from crewai_tools import ScrapeWebsiteTool
-                scraper = ScrapeWebsiteTool(website_url=self.state.website)
-                scraped = scraper.run()
-                self.state.website_content = str(scraped)[:4000] if scraped else ""
-            except Exception:
-                self.state.website_content = "Public web scraping unavailable. Evaluated from company domain context."
-
-            llm = get_llm(temperature=0.3)
+            llm = get_llm(temperature=0.3, max_tokens=1024)
             analyst = Agent(
                 role="Lead Research Analyst",
                 goal="Summarize company profile, business model, and target market.",
                 backstory="You research B2B companies and produce concise profiles based on available evidence.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1176,11 +1241,11 @@ async def run_agent9_lead_qualification(input_text: str) -> str:
                 expected_output="A concise company profile.",
                 agent=analyst,
             )
-            self.state.enrichment = str(Crew(agents=[analyst], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.enrichment = str(Crew(agents=[analyst], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
 
         @router(enrich_lead)
         def score_lead(self):
-            llm = get_llm(temperature=0.2)
+            llm = get_llm(temperature=0.2, max_tokens=64)
             prompt = f"""
 Classify this B2B sales lead as exactly HOT, WARM, or COLD.
 Lead: {self.state.lead_name} ({self.state.website})
@@ -1206,12 +1271,14 @@ REASON: brief explanation
 
         @listen("hot")
         def hot_outreach(self):
-            llm = get_llm(temperature=0.4)
+            llm = get_llm(temperature=0.4, max_tokens=1024)
             agent = Agent(
                 role="Sales Outreach Specialist",
                 goal="Draft a highly personalized B2B outreach email.",
                 backstory="You write respectful, value-focused introductory emails tailored to verified company details.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1219,17 +1286,19 @@ REASON: brief explanation
                 expected_output="An outreach email with subject line.",
                 agent=agent,
             )
-            self.state.draft_content = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.draft_content = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
             self.state.action = "Personalized Outreach Email Generated"
 
         @listen("warm")
         def warm_nurture(self):
-            llm = get_llm(temperature=0.4)
+            llm = get_llm(temperature=0.4, max_tokens=1024)
             agent = Agent(
                 role="Lead Nurture Specialist",
                 goal="Draft 3 weekly educational nurture tips for this lead.",
                 backstory="You design helpful, non-pushy educational content sequences for potential clients.",
                 llm=llm,
+                max_iter=2,
+                max_retry_limit=0,
                 verbose=False,
             )
             task = Task(
@@ -1237,7 +1306,7 @@ REASON: brief explanation
                 expected_output="Three educational nurture tips.",
                 agent=agent,
             )
-            self.state.draft_content = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).strip()
+            self.state.draft_content = str(Crew(agents=[agent], tasks=[task], max_rpm=10, verbose=False).kickoff()).strip()
             self.state.action = "Educational Nurture Sequence Prepared"
 
         @listen("cold")
@@ -1249,7 +1318,7 @@ REASON: brief explanation
         def finish_lead(self):
             pass
 
-    flow = LeadQualificationFlow(c_name=name, c_url=website)
+    flow = LeadQualificationFlow(c_name=name, c_url=website, site_text=prefetched_site)
     await asyncio.to_thread(flow.kickoff)
 
     return (
@@ -1280,18 +1349,20 @@ async def run_agent10_approval_report(input_text: str) -> str:
         topic = parts[0].replace("Topic:", "").strip()
         audience = parts[1].strip() or audience
 
-    search_data = await asyncio.to_thread(
-        perform_duckduckgo_search,
+    search_data = await _prefetch_with_timeout(
+        lambda q: perform_duckduckgo_search(q, max_results=4, timeout=10),
         f"{topic} market analysis recent trends",
-        5,
+        "Web search",
+        15.0,
     )
-    llm = get_llm(temperature=0.3)
+    llm_researcher = get_llm(temperature=0.3, max_tokens=1536)
+    llm_writer = get_llm(temperature=0.3, max_tokens=2560)
 
     researcher = Agent(
         role="Senior Research Analyst",
         goal="Compile verified research notes and data points from public sources.",
         backstory="You gather market facts, verify technical developments, and document source citations.",
-        llm=llm,
+        llm=llm_researcher,
         max_iter=3,
         max_retry_limit=0,
         verbose=False,
@@ -1301,7 +1372,7 @@ async def run_agent10_approval_report(input_text: str) -> str:
         role="Executive Report Writer",
         goal="Produce a comprehensive, structured Markdown report ready for stakeholder approval.",
         backstory="You write clear, evidence-based executive reports for leadership teams.",
-        llm=llm,
+        llm=llm_writer,
         max_iter=3,
         max_retry_limit=0,
         verbose=False,
@@ -1364,104 +1435,76 @@ async def health_check():
 # ---------------------------------------------------------------------------
 # Core 10 Agent POST Endpoints
 # ---------------------------------------------------------------------------
+async def execute_agent_endpoint(agent_label: str, coro) -> AgentResponse:
+    """Execute an agent coroutine with timeout enforcement and safe timing logs."""
+    started = time.monotonic()
+    try:
+        output = await asyncio.wait_for(coro, timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
+        logger.info("%s completed in %.2fs", agent_label, time.monotonic() - started)
+        return AgentResponse(output=output)
+    except Exception as e:
+        logger.warning("%s failed after %.2fs (%s)", agent_label, time.monotonic() - started, type(e).__name__)
+        raise handle_agent_exception(agent_label, e)
+
+
 @app.post("/agent1", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent1(payload: AgentRequest):
     """Agent 1: Blog Post Crew (Sequential research, writing, and editing)."""
-    try:
-        output = await asyncio.wait_for(run_agent1_blog_post(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 1", e)
+    return await execute_agent_endpoint("Agent 1", run_agent1_blog_post(payload.input))
 
 
 @app.post("/agent2", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent2(payload: AgentRequest):
     """Agent 2: Competitor Analysis Crew (Pre-fetched sequential scraping, pricing, and SWOT)."""
-    try:
-        output = await asyncio.wait_for(run_agent2_competitor_analysis(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 2", e)
+    return await execute_agent_endpoint("Agent 2", run_agent2_competitor_analysis(payload.input))
 
 
 @app.post("/agent3", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent3(payload: AgentRequest):
     """Agent 3: Meeting Notes Crew (Async subtasks + structured action items table)."""
-    try:
-        output = await asyncio.wait_for(run_agent3_meeting_notes(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 3", e)
+    return await execute_agent_endpoint("Agent 3", run_agent3_meeting_notes(payload.input))
 
 
 @app.post("/agent4", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent4(payload: AgentRequest):
     """Agent 4: Data Report Crew (Pandas ground-truth metrics + verified report)."""
-    try:
-        output = await asyncio.wait_for(run_agent4_data_report(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 4", e)
+    return await execute_agent_endpoint("Agent 4", run_agent4_data_report(payload.input))
 
 
 @app.post("/agent5", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent5(payload: AgentRequest):
     """Agent 5: Customer Support Flow (Event-driven ticket classification and routing)."""
-    try:
-        output = await asyncio.wait_for(run_agent5_customer_support(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 5", e)
+    return await execute_agent_endpoint("Agent 5", run_agent5_customer_support(payload.input))
 
 
 @app.post("/agent6", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent6(payload: AgentRequest):
     """Agent 6: Resume Screening Flow (Score-based routing to shortlist or rejection)."""
-    try:
-        output = await asyncio.wait_for(run_agent6_resume_screening(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 6", e)
+    return await execute_agent_endpoint("Agent 6", run_agent6_resume_screening(payload.input))
 
 
 @app.post("/agent7", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent7(payload: AgentRequest):
     """Agent 7: Bug Triage Flow (Category router to Bug, Feature, or Question crews)."""
-    try:
-        output = await asyncio.wait_for(run_agent7_bug_triage(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 7", e)
+    return await execute_agent_endpoint("Agent 7", run_agent7_bug_triage(payload.input))
 
 
 @app.post("/agent8", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent8(payload: AgentRequest):
     """Agent 8: Content Repurposing Flow (Parallel generation of LinkedIn, Twitter, Newsletter)."""
-    try:
-        output = await asyncio.wait_for(run_agent8_content_repurposing(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 8", e)
+    return await execute_agent_endpoint("Agent 8", run_agent8_content_repurposing(payload.input))
 
 
 @app.post("/agent9", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent9(payload: AgentRequest):
     """Agent 9: Lead Qualification Flow (Scraping, enrichment, HOT/WARM/COLD scoring)."""
-    try:
-        output = await asyncio.wait_for(run_agent9_lead_qualification(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 9", e)
+    return await execute_agent_endpoint("Agent 9", run_agent9_lead_qualification(payload.input))
 
 
 @app.post("/agent10", response_model=AgentResponse, tags=["Agents"])
 async def endpoint_agent10(payload: AgentRequest):
     """Agent 10: Approval Report Crew (Live research and executive report drafting)."""
-    try:
-        output = await asyncio.wait_for(run_agent10_approval_report(payload.input), timeout=AGENT_REQUEST_TIMEOUT_SECONDS)
-        return AgentResponse(output=output)
-    except Exception as e:
-        raise handle_agent_exception("Agent 10", e)
+    return await execute_agent_endpoint("Agent 10", run_agent10_approval_report(payload.input))
 
 
 if __name__ == "__main__":
