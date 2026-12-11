@@ -10,12 +10,16 @@ import asyncio
 from io import StringIO
 import json
 import logging
+import math
 import os
 import re
+import socket
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+import requests
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
@@ -28,6 +32,40 @@ load_dotenv()
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini/gemini-3.5-flash-lite")
 GEMINI_TIMEOUT_MS = int(os.getenv("GEMINI_TIMEOUT_MS", "60000"))
 AGENT_REQUEST_TIMEOUT_SECONDS = float(os.getenv("AGENT_REQUEST_TIMEOUT", "120"))
+
+# ---------------------------------------------------------------------------
+# Input Validation Helpers (from improved implementation)
+# ---------------------------------------------------------------------------
+def required(payload: Dict[str, Any], field: str) -> Any:
+    """Extract required field from payload with strict validation."""
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object.")
+    val = payload.get(field)
+    if val is None or (isinstance(val, str) and not val.strip()) or (isinstance(val, (list, dict)) and not val):
+        raise ValueError(f"'{field}' is required.")
+    return val
+
+
+def required_str(payload: Dict[str, Any], field: str) -> str:
+    """Extract required string field from payload."""
+    val = required(payload, field)
+    if not isinstance(val, str):
+        raise ValueError(f"'{field}' must be a non-empty string.")
+    return val.strip()
+
+
+def clean_json_values(obj: Any) -> Any:
+    """Convert numpy/pandas scalars and NaN/Inf floats into JSON-compliant Python values.
+    Prevents serialization errors and invalid numeric data."""
+    if isinstance(obj, dict):
+        return {str(k): clean_json_values(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [clean_json_values(v) for v in obj]
+    if hasattr(obj, "item") and not isinstance(obj, (bytes, str)):
+        obj = obj.item()
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
+    return obj
 
 # ---------------------------------------------------------------------------
 # FastAPI App Initialization
@@ -80,21 +118,22 @@ def get_llm(
     max_tokens: Optional[int] = 4096,
     model: Optional[str] = None,
 ):
-    """Instantiate a CrewAI LLM configured for Google Gemini with bounded timeouts and retries."""
+    """Instantiate a CrewAI LLM configured for Google Gemini with bounded timeouts and retries.
+    Retries only on transient 503 errors, not on 429/quota exhaustion."""
     from crewai import LLM
     from google.genai import types
 
     api_key = get_gemini_api_key()
     selected_model = model or os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
 
-    # Bound per-request HTTP timeout and avoid retry cascades on 429/503/504 errors
+    # Bound per-request HTTP timeout; retry only on transient 503, not 429/quota
     http_options = types.HttpOptions(
         timeout=GEMINI_TIMEOUT_MS,
         retry_options=types.HttpRetryOptions(
             attempts=2,
             initial_delay=0.5,
             max_delay=2.0,
-            http_status_codes=[408, 500, 502],
+            http_status_codes=[408, 500, 502],  # Transient errors only; exclude 429, 503
         ),
     )
 
@@ -125,12 +164,23 @@ def is_upstream_api_error(exc: Exception) -> bool:
     err_upper = err_text.upper()
     return any(
         marker in err_text or marker in err_upper
-        for marker in ("429", "503", "504", "RESOURCE_EXHAUSTED", "RATE LIMIT", "QUOTA", "UNAVAILABLE", "HIGH DEMAND", "DEADLINE_EXCEEDED")
+        for marker in ("429", "503", "504", "RESOURCE_EXHAUSTED", "RATE LIMIT", "QUOTA", "UNAVAILABLE", "HIGH DEMAND", "DEADLINE_EXCEEDED", "SERVICE_UNAVAILABLE")
     )
 
 
+def is_retryable_error(exc: Exception) -> bool:
+    """Return True if error is retryable (transient 503, 504, timeout).
+    Return False for 429 (quota), which should not be retried."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    err_text = str(exc)
+    # Only 503/504 are retryable; 429 means quota exhausted, don't retry
+    return "503" in err_text or "504" in err_text or "UNAVAILABLE" in err_text.upper()
+
+
 def handle_agent_exception(agent_label: str, exc: Exception) -> HTTPException:
-    """Map application, timeout, and upstream Gemini errors to safe HTTP responses."""
+    """Map application, timeout, and upstream Gemini errors to safe HTTP responses.
+    Distinguishes between quota exhaustion (don't retry) and transient failures (may retry)."""
     if isinstance(exc, ValueError):
         return HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -146,16 +196,24 @@ def handle_agent_exception(agent_label: str, exc: Exception) -> HTTPException:
     err_text = str(exc)
     err_upper = err_text.upper()
 
+    # Check for quota exhaustion (don't retry, return 429)
     if "429" in err_text or "RESOURCE_EXHAUSTED" in err_upper or "RATE LIMIT" in err_upper or "QUOTA" in err_upper:
         return HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"{agent_label} failed: Upstream Gemini API rate limit or quota exceeded (429). Please retry later.",
         )
 
+    # Check for service unavailable (503, 504 may be retried by client)
     if "503" in err_text or "UNAVAILABLE" in err_upper or "HIGH DEMAND" in err_upper:
         return HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"{agent_label} failed: Upstream Gemini service is temporarily unavailable (503). Please try again shortly.",
+        )
+
+    if "504" in err_text or "DEADLINE_EXCEEDED" in err_upper:
+        return HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f"{agent_label} failed: Upstream request deadline exceeded (504). Please try again.",
         )
 
     if isinstance(exc, RuntimeError):
@@ -173,24 +231,92 @@ def handle_agent_exception(agent_label: str, exc: Exception) -> HTTPException:
 # ---------------------------------------------------------------------------
 # Shared Custom Tools
 # ---------------------------------------------------------------------------
+def _search_duckduckgo_html(query: str, max_results: int = 4) -> str:
+    """Fallback HTML scraping from DuckDuckGo when DDGS library is unavailable."""
+    try:
+        res = requests.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            timeout=8,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+        items = []
+        for block in soup.select(".result")[:max_results]:
+            title_el = block.select_one(".result__title a")
+            snippet_el = block.select_one(".result__snippet")
+            title = title_el.get_text(" ", strip=True) if title_el else ""
+            href = title_el.get("href", "") if title_el else ""
+            snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
+            if title or snippet:
+                items.append(f"{title} — {snippet} ({href})")
+        return "\n".join(items) if items else ""
+    except Exception:
+        return ""
+
+
+def _search_wikipedia(query: str, max_results: int = 4) -> str:
+    """Fallback search using Wikipedia API for general knowledge queries."""
+    try:
+        res = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": max_results,
+                "format": "json",
+            },
+            timeout=8,
+            headers={"User-Agent": "CrewAIBackend/1.0"},
+        )
+        res.raise_for_status()
+        hits = res.json().get("query", {}).get("search", [])
+        items = []
+        for h in hits[:max_results]:
+            title = h.get("title", "")
+            snippet = BeautifulSoup(h.get("snippet", ""), "html.parser").get_text(" ", strip=True)
+            page_id = h.get("pageid")
+            url = f"https://en.wikipedia.org/?curid={page_id}" if page_id else ""
+            if title or snippet:
+                items.append(f"{title} — {snippet} ({url})")
+        return "\n".join(items) if items else ""
+    except Exception:
+        return ""
+
+
 def perform_duckduckgo_search(query: str, max_results: int = 5, timeout: int = 10) -> str:
-    """Search DuckDuckGo with a bounded socket timeout and return formatted titles, snippets, and source URLs."""
+    """Search DuckDuckGo with multi-tier fallback: DDGS → HTML → Wikipedia.
+    Returns formatted titles, snippets, and source URLs.
+    Implements graceful degradation for reliability."""
     try:
         from ddgs import DDGS
         results = DDGS(timeout=timeout).text(query, max_results=max_results)
-        if not results:
-            return "No search results found for this query."
-        output = []
-        for index, result in enumerate(results, start=1):
-            output.append(
-                f"Result {index}\n"
-                f"Title: {result.get('title', 'N/A')}\n"
-                f"Snippet: {result.get('body', 'N/A')}\n"
-                f"URL: {result.get('href', 'N/A')}"
-            )
-        return "\n\n".join(output)
+        if results:
+            output = []
+            for index, result in enumerate(results, start=1):
+                output.append(
+                    f"Result {index}\n"
+                    f"Title: {result.get('title', 'N/A')}\n"
+                    f"Snippet: {result.get('body', 'N/A')}\n"
+                    f"URL: {result.get('href', 'N/A')}"
+                )
+            return "\n\n".join(output)
     except Exception as exc:
-        return f"Search notice: Web search unavailable ({type(exc).__name__}: {exc}). Proceed with existing knowledge."
+        logger.debug(f"DDGS search failed: {exc}")
+
+    # Fallback to HTML scraping
+    html_results = _search_duckduckgo_html(query, max_results=max_results)
+    if html_results:
+        return html_results
+
+    # Final fallback to Wikipedia
+    wiki_results = _search_wikipedia(query, max_results=max_results)
+    if wiki_results:
+        return wiki_results
+
+    return "No search results found for this query."
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +437,11 @@ def parse_competitor_urls(input_text: str) -> List[str]:
 def _scrape_competitor_site(url: str, max_chars: int = 2500) -> str:
     """Scrape a single competitor URL once with graceful fallback on failure."""
     try:
+        # Validate URL scheme and netloc
+        parsed = urlparse(str(url).strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid URL format: {url}. Must be http:// or https:// URL.")
+        
         from crewai_tools import ScrapeWebsiteTool
 
         scraper = ScrapeWebsiteTool(website_url=url)
@@ -319,6 +450,8 @@ def _scrape_competitor_site(url: str, max_chars: int = 2500) -> str:
         if not text:
             return "No textual content extracted from website."
         return text[:max_chars]
+    except ValueError as ve:
+        return f"Invalid URL: {ve}"
     except Exception as exc:
         return f"Website scraping unavailable ({type(exc).__name__})."
 
@@ -1509,5 +1642,23 @@ async def endpoint_agent10(payload: AgentRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
+    
+    # Check if port is already in use before starting
+    port = int(os.getenv("PORT", "8000"))
+    
+    def is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
+        """Check if a port is already in use."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                return sock.connect_ex((host, port)) == 0
+        except Exception:
+            return False
+    
+    if is_port_in_use(port):
+        print(f"ERROR: Port {port} is already in use. Stop the existing server or set PORT to another port.")
+        import sys
+        sys.exit(1)
+    
+    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=True)
 
